@@ -126,8 +126,76 @@ export class BarcodeView extends BarcodeScannerBaseView {
             const types = getBarcodeTypes(null);
             barcodeView.setDecoderFactory(new com.journeyapps.barcodescanner.DefaultDecoderFactory(types));
         }
+        // one-shot focus is what the library starts with: a code held close stays blurred. Continuous focus, and a tap steers it.
+        const cameraSettings = barcodeView.getCameraSettings();
+        cameraSettings.setAutoFocusEnabled(true);
+        cameraSettings.setContinuousFocusEnabled(true);
+        barcodeView.setCameraSettings(cameraSettings);
+        barcodeView.setOnTouchListener(
+            new android.view.View.OnTouchListener({
+                onTouch: (_view, event) => {
+                    if (event.getAction() === android.view.MotionEvent.ACTION_UP) {
+                        this.focusAt(event.getX(), event.getY());
+                    }
+                    return true;
+                },
+            })
+        );
         if (!this.pause) {
             this.resumeScanning();
+        }
+    }
+
+    /** Tap to focus: a focus and metering area of the camera (coordinates -1000..1000, rotated like the preview) around the touch point. */
+    focusAt(x: number, y: number) {
+        try {
+            const barcodeView = this.nativeViewProtected;
+            const width = barcodeView.getWidth();
+            const height = barcodeView.getHeight();
+            const instance = barcodeView.getCameraInstance();
+            if (!width || !height || !instance) {
+                return;
+            }
+            const cameraId = barcodeView.getCameraSettings().getRequestedCameraId();
+            const info = new android.hardware.Camera.CameraInfo();
+            android.hardware.Camera.getCameraInfo(cameraId, info);
+            const activity = Application.android.foregroundActivity || Application.android.startActivity;
+            const degrees = activity.getWindowManager().getDefaultDisplay().getRotation() * 90;
+            const front = info.facing === android.hardware.Camera.CameraInfo.CAMERA_FACING_FRONT;
+            const orientation = front ? (360 - ((info.orientation + degrees) % 360)) % 360 : (info.orientation - degrees + 360) % 360;
+            const matrix = new android.graphics.Matrix();
+            matrix.setScale(front ? -1 : 1, 1);
+            matrix.postRotate(orientation);
+            matrix.postScale(width / 2000, height / 2000);
+            matrix.postTranslate(width / 2, height / 2);
+            const inverse = new android.graphics.Matrix();
+            matrix.invert(inverse);
+            const point = Array.create('float', 2);
+            point[0] = x;
+            point[1] = y;
+            inverse.mapPoints(point);
+            const half = 150;
+            const clamp = (value: number) => Math.max(-1000, Math.min(1000, Math.round(value)));
+            const centerX = Math.max(-1000 + half, Math.min(1000 - half, point[0]));
+            const centerY = Math.max(-1000 + half, Math.min(1000 - half, point[1]));
+            const area = new android.hardware.Camera.Area(new android.graphics.Rect(clamp(centerX - half), clamp(centerY - half), clamp(centerX + half), clamp(centerY + half)), 1000);
+            const areas = new java.util.ArrayList<android.hardware.Camera.Area>();
+            areas.add(area);
+            instance.changeCameraParameters(
+                new com.journeyapps.barcodescanner.camera.CameraParametersCallback({
+                    changeCameraParameters: (parameters) => {
+                        if (parameters.getMaxNumFocusAreas() > 0) {
+                            parameters.setFocusAreas(areas);
+                        }
+                        if (parameters.getMaxNumMeteringAreas() > 0) {
+                            parameters.setMeteringAreas(areas);
+                        }
+                        return parameters;
+                    },
+                })
+            );
+        } catch (error) {
+            // focusing is a convenience: a camera that refuses keeps its continuous focus
         }
     }
 

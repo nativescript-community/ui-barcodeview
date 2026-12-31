@@ -10,9 +10,36 @@ import {
     torchOnProperty,
 } from './index.common';
 
+/**
+ * Target of the tap gesture recognizer. UIKit keeps the target unretained, so the view holds this object
+ * and this object only holds a weak reference to the view: no retain cycle.
+ */
+@NativeClass
+class BarcodeTapHandler extends NSObject {
+    public static ObjCExposedMethods = {
+        onTap: { returns: interop.types.void, params: [interop.types.id] },
+    };
+    private _owner: WeakRef<BarcodeView>;
+
+    static initWithOwner(owner: WeakRef<BarcodeView>): BarcodeTapHandler {
+        const handler = BarcodeTapHandler.new() as BarcodeTapHandler;
+        handler._owner = owner;
+        return handler;
+    }
+
+    onTap(recognizer: UITapGestureRecognizer) {
+        const owner = this._owner && this._owner.get();
+        if (owner && recognizer && recognizer.view) {
+            owner.focusAt(recognizer.locationInView(recognizer.view));
+        }
+    }
+}
+
 export class BarcodeView extends BarcodeScannerBaseView {
     private _reader: QRCodeReader;
     private _hasSupport;
+    private _tapHandler: BarcodeTapHandler;
+    private _tapRecognizer: UITapGestureRecognizer;
 
     constructor() {
         super();
@@ -39,6 +66,14 @@ export class BarcodeView extends BarcodeScannerBaseView {
     }
 
     disposeNativeView() {
+        if (this._tapRecognizer) {
+            const view = this._tapRecognizer.view;
+            if (view) {
+                view.removeGestureRecognizer(this._tapRecognizer);
+            }
+            this._tapRecognizer = null;
+        }
+        this._tapHandler = null;
         this._reader = null;
         this._player = null;
         this.lastText = null;
@@ -50,6 +85,13 @@ export class BarcodeView extends BarcodeScannerBaseView {
 
     initNativeView() {
         super.initNativeView();
+        if (this._hasSupport && this.nativeViewProtected) {
+            // tap to focus. The recognizer does not cancel touches, so nothing else on the view is affected.
+            this._tapHandler = BarcodeTapHandler.initWithOwner(new WeakRef(this));
+            this._tapRecognizer = UITapGestureRecognizer.alloc().initWithTargetAction(this._tapHandler, 'onTap');
+            this._tapRecognizer.cancelsTouchesInView = false;
+            this.nativeViewProtected.addGestureRecognizer(this._tapRecognizer);
+        }
         this._reader.setCompletionWithBlock((text, format) => {
             if (!this.reportDuplicates && text === this.lastText) {
                 // Prevent duplicate scans
@@ -103,8 +145,9 @@ export class BarcodeView extends BarcodeScannerBaseView {
             request('camera')
                 .then((r) => (Array.isArray(r) ? r[0] : r) === 'authorized')
                 .then((r) => {
-                    if (r) {
+                    if (r && this._reader) {
                         this._reader.startScanning();
+                        this.configureFocus();
                     }
                 })
                 .catch((err) => {
@@ -113,6 +156,93 @@ export class BarcodeView extends BarcodeScannerBaseView {
                         throw err;
                     }, 0);
                 });
+        }
+    }
+
+    /** The device of the input the capture session currently uses (the QRCodeReader swaps inputs to switch camera). */
+    private getCaptureDevice(): AVCaptureDevice | null {
+        const previewLayer = this._reader && this._reader.previewLayer;
+        const session = previewLayer && previewLayer.session;
+        const input = session && (session.inputs.firstObject as AVCaptureDeviceInput);
+        return (input && input.device) || null;
+    }
+
+    /**
+     * Continuous autofocus and autoexposure: the default is a one-shot focus, so a code held close can stay blurred.
+     * Called each time the camera starts or switches, as the device in use can change.
+     */
+    private configureFocus() {
+        const device = this.getCaptureDevice();
+        if (!device) {
+            return;
+        }
+        let locked = false;
+        try {
+            locked = device.lockForConfiguration();
+            if (!locked) {
+                return;
+            }
+            if (device.isFocusModeSupported(AVCaptureFocusMode.ContinuousAutoFocus)) {
+                device.focusMode = AVCaptureFocusMode.ContinuousAutoFocus;
+            }
+            if (device.isExposureModeSupported(AVCaptureExposureMode.ContinuousAutoExposure)) {
+                device.exposureMode = AVCaptureExposureMode.ContinuousAutoExposure;
+            }
+            // a choice: codes are scanned close up, so do not hunt for far objects
+            if (device.autoFocusRangeRestrictionSupported) {
+                device.autoFocusRangeRestriction = AVCaptureAutoFocusRangeRestriction.Near;
+            }
+            // faster focus changes matter more than smooth ones for scanning
+            if (device.smoothAutoFocusSupported) {
+                device.smoothAutoFocusEnabled = false;
+            }
+        } catch (error) {
+            // focusing is a convenience: a device that refuses keeps its current mode
+        } finally {
+            if (locked) {
+                device.unlockForConfiguration();
+            }
+        }
+    }
+
+    /** Tap to focus. `point` is in the coordinate space of the native view. */
+    focusAt(point: CGPoint) {
+        const view = this.nativeViewProtected as UIView;
+        const device = this.getCaptureDevice();
+        if (!view || !device || !this._reader || !this._reader.running()) {
+            return;
+        }
+        const previewLayer = this._reader.previewLayer;
+        let locked = false;
+        try {
+            const devicePoint = previewLayer.captureDevicePointOfInterestForPoint(view.layer.convertPointToLayer(point, previewLayer));
+            locked = device.lockForConfiguration();
+            if (!locked) {
+                return;
+            }
+            if (device.focusPointOfInterestSupported) {
+                device.focusPointOfInterest = devicePoint;
+                // continuous autofocus keeps refocusing from this point
+                if (device.isFocusModeSupported(AVCaptureFocusMode.ContinuousAutoFocus)) {
+                    device.focusMode = AVCaptureFocusMode.ContinuousAutoFocus;
+                } else if (device.isFocusModeSupported(AVCaptureFocusMode.AutoFocus)) {
+                    device.focusMode = AVCaptureFocusMode.AutoFocus;
+                }
+            }
+            if (device.exposurePointOfInterestSupported) {
+                device.exposurePointOfInterest = devicePoint;
+                if (device.isExposureModeSupported(AVCaptureExposureMode.ContinuousAutoExposure)) {
+                    device.exposureMode = AVCaptureExposureMode.ContinuousAutoExposure;
+                } else if (device.isExposureModeSupported(AVCaptureExposureMode.AutoExpose)) {
+                    device.exposureMode = AVCaptureExposureMode.AutoExpose;
+                }
+            }
+        } catch (error) {
+            // focusing is a convenience: a device that refuses keeps its current mode
+        } finally {
+            if (locked) {
+                device.unlockForConfiguration();
+            }
         }
     }
 
@@ -138,6 +268,10 @@ export class BarcodeView extends BarcodeScannerBaseView {
 
     [preferFrontCameraProperty.setNative](value: boolean) {
         this._reader.switchDeviceInput();
+        if (this._reader.running()) {
+            // the capture device changed
+            this.configureFocus();
+        }
     }
 }
 

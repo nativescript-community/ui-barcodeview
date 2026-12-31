@@ -28,7 +28,9 @@ class BarcodeTapHandler extends NSObject {
     }
 
     onTap(recognizer: UITapGestureRecognizer) {
-        const owner = this._owner && this._owner.get();
+        // `get` is the old NativeScript WeakRef accessor, `deref` the standard one
+        const ref = this._owner as any;
+        const owner = ref && (ref.deref ? ref.deref() : ref.get()) as BarcodeView;
         if (owner && recognizer && recognizer.view) {
             owner.focusAt(recognizer.locationInView(recognizer.view));
         }
@@ -215,7 +217,8 @@ export class BarcodeView extends BarcodeScannerBaseView {
         const previewLayer = this._reader.previewLayer;
         let locked = false;
         try {
-            const devicePoint = previewLayer.captureDevicePointOfInterestForPoint(view.layer.convertPointToLayer(point, previewLayer));
+            const layerPoint = view.layer.convertPointToLayer(point, previewLayer);
+            const devicePoint = previewLayer.captureDevicePointOfInterestForPoint(layerPoint);
             locked = device.lockForConfiguration();
             if (!locked) {
                 return;

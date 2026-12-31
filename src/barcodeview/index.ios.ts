@@ -101,7 +101,7 @@ export class BarcodeView extends BarcodeScannerBaseView {
     resumeScanning(): void {
         if (this._reader && !this._reader.running()) {
             request('camera')
-                .then((r) => r[0] === 'authorized')
+                .then((r) => (Array.isArray(r) ? r[0] : r) === 'authorized')
                 .then((r) => {
                     if (r) {
                         this._reader.startScanning();
